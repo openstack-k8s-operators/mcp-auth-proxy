@@ -1,0 +1,67 @@
+# Minimal example: an MCP client container reaching an upstream MCP server
+# through mcp-auth-proxy. This mirrors what openstack-operator generates for
+# OpenStackAssistant spec.mcpServers[] entries that set `audience`.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mcp-client-example
+  namespace: openstack
+spec:
+  serviceAccountName: openstackassistant-assistant
+  containers:
+    - name: agent
+      image: registry.example.com/my-mcp-client:latest
+      env:
+        # The client talks plain HTTP to loopback; it never sees the token.
+        - name: MCP_SERVER_openstack
+          value: http://127.0.0.1:9100/mcp
+    - name: mcp-proxy-openstack
+      image: quay.io/openstack-k8s-operators/mcp-auth-proxy:main
+      args:
+        - --listen=127.0.0.1:9100
+        - --upstream=https://openstackclient-mcp.openstack.svc:8080/openstack/
+        - --token-file=/var/run/secrets/mcp/openstack/token
+        - --ca-file=/etc/pki/mcp/openstack/ca.crt
+      readinessProbe:
+        exec:
+          command: ["/mcp-auth-proxy", "healthcheck", "--addr=127.0.0.1:9100"]
+        periodSeconds: 10
+      livenessProbe:
+        exec:
+          command: ["/mcp-auth-proxy", "healthcheck", "--addr=127.0.0.1:9100"]
+        periodSeconds: 30
+        failureThreshold: 3
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { cpu: 200m, memory: 64Mi }
+      volumeMounts:
+        - name: mcp-token-openstack
+          mountPath: /var/run/secrets/mcp/openstack
+          readOnly: true
+        - name: mcp-pki-openstack
+          mountPath: /etc/pki/mcp/openstack
+          readOnly: true
+  volumes:
+    - name: mcp-token-openstack
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: openstackclient-mcp.openstack.svc   # must match the server's configured audience
+              expirationSeconds: 600
+              path: token
+    - name: mcp-pki-openstack
+      projected:
+        sources:
+          - secret:
+              name: openstackclient-mcp-ca
+              items:
+                - key: ca.crt
+                  path: ca.crt

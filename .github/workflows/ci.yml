@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.26.x"
+  REGISTRY: quay.io
+  IMAGE: quay.io/openstack-k8s-operators/mcp-auth-proxy
+
+jobs:
+  test:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Check formatting
+        run: make fmt-check
+
+      - name: Go vet
+        run: make vet
+
+      - name: Verify go.mod tidy
+        run: make tidy-check
+
+      - name: Run tests
+        run: make test
+
+      - name: Build binary
+        run: make build
+
+  image:
+    name: Build & Push Image
+    needs:
+      - test
+    runs-on: ubuntu-latest
+    env:
+      # The secrets context is not available in step-level `if:` expressions,
+      # so expose push eligibility through an env var.
+      CAN_PUSH: ${{ github.event_name != 'pull_request' && secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute version
+        id: version
+        run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Quay.io
+        if: env.CAN_PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Build image for smoke tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          build-args: PROXY_VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ env.IMAGE }}:ci-${{ github.sha }}
+          cache-from: type=gha,scope=mcp-auth-proxy
+          cache-to: type=gha,mode=max,scope=mcp-auth-proxy
+
+      - name: Smoke test image
+        run: |
+          docker run --rm ${{ env.IMAGE }}:ci-${{ github.sha }} version
+          # Must refuse a non-loopback listen address (fail-closed).
+          if docker run --rm ${{ env.IMAGE }}:ci-${{ github.sha }} \
+               --listen=0.0.0.0:9100 --upstream=https://example.invalid/mcp --token-file=/tmp/t; then
+            echo "expected non-loopback listen to be refused"; exit 1
+          fi
+
+      - name: Push multi-arch image
+        id: push
+        if: env.CAN_PUSH == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          build-args: PROXY_VERSION=${{ steps.version.outputs.version }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ github.ref_type == 'tag' && format('{0}:{1}', env.IMAGE, github.ref_name) || format('{0}:main', env.IMAGE) }}
+          cache-from: type=gha,scope=mcp-auth-proxy
+
+      - name: Record digest
+        if: steps.push.outputs.digest != ''
+        run: |
+          echo "Published ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,6 @@
+bin/
+.git/
+.github/
+*.test
+coverage.out
+/mcp-auth-proxy

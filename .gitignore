@@ -1,0 +1,7 @@
+bin/
+*.test
+coverage.out
+.DS_Store
+
+# Locally built binary
+/mcp-auth-proxy
